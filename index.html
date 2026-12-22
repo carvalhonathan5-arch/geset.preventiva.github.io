@@ -4936,7 +4936,8 @@ async function receiveRecordsFromPcTxTarget(txTarget) {
 
     return await importIncomingTokenToHistory(tokenStr, 'PC (via QR Code)');
   } catch (err) {
-    showNotice(err.message || 'Erro ao receber os dados do PC.', true);
+    const detail = err ? `${err.name || 'Erro'}: ${err.message || String(err)}` : 'Falha desconhecida';
+    showNotice(`Erro ao receber dados do PC [${detail}]`, true, 9000);
     return false;
   }
 }
@@ -5227,16 +5228,22 @@ async function importIncomingTokenToHistory(rawQrText, sourceLabel = 'QR Code') 
 }
 
 async function handleScannedOrUrlPayload(rawText) {
-  const rxTarget = parseRxTargetFromText(rawText);
-  if (rxTarget) {
-    openMobileSendToPcModal(rxTarget);
-    return true;
+  try {
+    const rxTarget = parseRxTargetFromText(rawText);
+    if (rxTarget) {
+      openMobileSendToPcModal(rxTarget);
+      return true;
+    }
+    const txTarget = parseTxTargetFromText(rawText);
+    if (txTarget) {
+      return await receiveRecordsFromPcTxTarget(txTarget);
+    }
+    return await importIncomingTokenToHistory(rawText, 'QR Code');
+  } catch (err) {
+    const detail = err ? `${err.name || 'Erro'}: ${err.message || String(err)}` : 'Falha desconhecida';
+    showNotice(`Erro ao interpretar QR Code [${detail}]`, true, 9000);
+    return false;
   }
-  const txTarget = parseTxTargetFromText(rawText);
-  if (txTarget) {
-    return await receiveRecordsFromPcTxTarget(txTarget);
-  }
-  return await importIncomingTokenToHistory(rawText, 'QR Code');
 }
 
 async function checkUrlHashForQrImport() {
@@ -5317,88 +5324,103 @@ async function openQrScannerModal() {
   const videoWrap = document.getElementById('scannerVideoWrap');
   const video = document.getElementById('scannerVideo');
   document.getElementById('qrManualPaste').value = '';
+  statusEl.style.color = '';
   modal.style.display = 'flex';
   syncBodyModalLock();
 
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    statusEl.textContent =
-      'Abra o app Câmera normal do celular, aponte para o QR Code do PC e toque no link.';
+  const reportScannerError = (prefix, err) => {
+    const detail = err ? `${err.name || 'Erro'}: ${err.message || String(err)}` : 'Motivo desconhecido';
+    statusEl.style.color = 'var(--pend-color)';
+    statusEl.textContent = `${prefix} [${detail}]`;
+    if (typeof showNotice === 'function') {
+      showNotice(`${prefix} (${detail})`, true, 9000);
+    }
+  };
+
+  if (!window.isSecureContext) {
+    reportScannerError('Câmera bloqueada: o site precisa estar em HTTPS ou localhost.', new Error('Contexto não seguro (HTTP)'));
+    return;
+  }
+
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    reportScannerError('API de câmera indisponível neste navegador.', new Error('navigator.mediaDevices.getUserMedia ausente'));
     return;
   }
 
   try {
-    scannerMediaStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' } },
-      audio: false
-    });
+    statusEl.textContent = 'Abrindo câmera traseira...';
+    try {
+      scannerMediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        },
+        audio: false
+      });
+    } catch (camConstraintsErr) {
+      scannerMediaStream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false
+      });
+    }
+
+    video.setAttribute('playsinline', 'true');
+    video.muted = true;
     video.srcObject = scannerMediaStream;
     await video.play();
     videoWrap.style.display = 'block';
-    statusEl.textContent = 'Aponte a câmera traseira para o QR Code na tela do PC:';
 
+    // Prioriza jsQR imediatamente; usa BarcodeDetector nativo apenas como apoio secundário
+    let fallbackJsQr = null;
+    let jsQrLoadErr = null;
+    let offCanvas = document.createElement('canvas');
+    let offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
     let nativeDetector = null;
+    let nativeDisabled = false;
+    let nativeFailCount = 0;
+    let lastNativeErr = null;
+
     if ('BarcodeDetector' in window) {
       try {
         nativeDetector = new BarcodeDetector({ formats: ['qr_code'] });
-      } catch (e) {
+      } catch (bdInitErr) {
         nativeDetector = null;
+        nativeDisabled = true;
+        lastNativeErr = bdInitErr;
       }
     }
 
-    let fallbackJsQr = null;
-    let offCanvas = null;
-    let offCtx = null;
-    let loadingFallback = false;
-
-    const activateJsQrFallback = async () => {
-      if (fallbackJsQr || loadingFallback) return;
-      loadingFallback = true;
-      try {
-        fallbackJsQr = await ensureJsQrLoaded();
-        offCanvas = document.createElement('canvas');
-        offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
-      } catch (e) {
-        if (!nativeDetector) {
-          statusEl.textContent =
-            'Sem internet para carregar leitor: use o app Câmera normal do celular no QR Code.';
-        }
-      } finally {
-        loadingFallback = false;
+    statusEl.textContent = 'Carregando motor de leitura jsQR...';
+    try {
+      fallbackJsQr = await ensureJsQrLoaded();
+      statusEl.textContent = 'Leitor jsQR ativo! Aponte a câmera para o QR Code:';
+    } catch (loadErr) {
+      jsQrLoadErr = loadErr;
+      if (nativeDetector) {
+        statusEl.textContent = 'jsQR indisponível offline; usando leitor nativo. Aponte para o QR Code:';
+      } else {
+        reportScannerError(
+          'Falha ao carregar motor jsQR e navegador sem BarcodeDetector.',
+          jsQrLoadErr
+        );
+        return;
       }
-    };
-
-    if (!nativeDetector) {
-      await activateJsQrFallback();
-    } else {
-      activateJsQrFallback();
     }
 
     let handling = false;
-    let nativeFailCount = 0;
+    let frameCounter = 0;
 
     const scanLoop = async () => {
       if (!scannerMediaStream || handling) return;
-      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+      if (video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
         let detectedVal = null;
+        frameCounter++;
 
-        if (nativeDetector) {
+        // 1. Prioridade máxima: jsQR (mais confiável em Android/Chrome e iOS)
+        if (fallbackJsQr && offCtx) {
           try {
-            const codes = await nativeDetector.detect(video);
-            if (codes && codes.length > 0 && codes[0].rawValue) {
-              detectedVal = codes[0].rawValue;
-            }
-          } catch (e) {
-            nativeFailCount++;
-            if (nativeFailCount >= 3) {
-              nativeDetector = null;
-              activateJsQrFallback();
-            }
-          }
-        }
-
-        if (!detectedVal && fallbackJsQr && offCtx && video.videoWidth > 0) {
-          try {
-            const scale = Math.min(1, 640 / video.videoWidth);
+            const scale = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
             const w = Math.floor(video.videoWidth * scale);
             const h = Math.floor(video.videoHeight * scale);
             if (offCanvas.width !== w || offCanvas.height !== h) {
@@ -5411,14 +5433,51 @@ async function openQrScannerModal() {
             if (res && res.data) {
               detectedVal = res.data;
             }
-          } catch (e) {}
+          } catch (jsQrFrameErr) {
+            if (!nativeDetector) {
+              reportScannerError('Erro ao processar quadro da câmera no jsQR.', jsQrFrameErr);
+            }
+          }
+        }
+
+        // 2. Apoio secundário: BarcodeDetector nativo (a cada 3 frames, se não falhou)
+        if (!detectedVal && nativeDetector && !nativeDisabled && (frameCounter % 3 === 0)) {
+          try {
+            const codes = await nativeDetector.detect(video);
+            if (codes && codes.length > 0 && codes[0].rawValue) {
+              detectedVal = codes[0].rawValue;
+            }
+          } catch (bdErr) {
+            lastNativeErr = bdErr;
+            nativeFailCount++;
+            if (nativeFailCount >= 2) {
+              nativeDisabled = true;
+              nativeDetector = null;
+              if (!fallbackJsQr) {
+                try {
+                  fallbackJsQr = await ensureJsQrLoaded();
+                  statusEl.textContent = 'BarcodeDetector falhou; alternado para jsQR. Aponte para o QR:';
+                } catch (e2) {
+                  reportScannerError('BarcodeDetector falhou e não foi possível carregar jsQR.', lastNativeErr);
+                }
+              } else {
+                statusEl.textContent = 'Leitor nativo falhou; mantendo prioridade no jsQR:';
+              }
+            }
+          }
         }
 
         if (detectedVal) {
           handling = true;
           hapticTap();
+          statusEl.style.color = 'var(--ok-color)';
+          statusEl.textContent = 'QR Code lido! Processando dados...';
           closeQrScanModal();
-          await handleScannedOrUrlPayload(detectedVal);
+          try {
+            await handleScannedOrUrlPayload(detectedVal);
+          } catch (payloadErr) {
+            showNotice(`Erro ao processar QR lido [${payloadErr.name || 'Erro'}: ${payloadErr.message || payloadErr}]`, true, 9000);
+          }
           return;
         }
       }
@@ -5426,8 +5485,15 @@ async function openQrScannerModal() {
     };
     scannerAnimationFrame = requestAnimationFrame(scanLoop);
   } catch (err) {
-    statusEl.textContent =
-      'Permita o acesso à câmera ou use o app Câmera normal do celular para ler o QR Code.';
+    let hint = 'Não foi possível iniciar a câmera.';
+    if (err && err.name === 'NotAllowedError') {
+      hint = 'Permissão de câmera negada pelo navegador/sistema.';
+    } else if (err && err.name === 'NotFoundError') {
+      hint = 'Nenhuma câmera encontrada neste aparelho.';
+    } else if (err && err.name === 'NotReadableError') {
+      hint = 'A câmera está em uso por outro aplicativo.';
+    }
+    reportScannerError(hint, err);
   }
 }
 
